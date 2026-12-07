@@ -1238,3 +1238,20 @@ h1, h2, h3, h4 {
     padding: 1.85rem 1.35rem;
   }
 }
+
+.dev-signature {
+  font-family: 'Playfair Display', Georgia, serif;
+  font-style: italic;
+  font-weight: 700;
+  font-size: 0.96rem;
+  letter-spacing: 0.6px;
+  color: var(--accent) !important;
+  padding: 0.15rem 0.45rem;
+  border-bottom: 1px dashed rgba(197, 155, 39, 0.55);
+  transition: all 0.25s ease;
+}
+
+.dev-signature:hover {
+  color: var(--white) !important;
+  border-bottom-color: var(--white);
+}
