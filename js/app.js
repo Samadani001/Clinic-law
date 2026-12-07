@@ -1,5 +1,5 @@
 // =========================================================================
-// 0. FIREBASE CONFIGURATION
+// 0. FIREBASE CONFIGURATION (Zero-Dependency Direct Cloud Connector)
 // =========================================================================
 const firebaseConfig = {
   apiKey: "AIzaSyASuHQr5Lb3MDgwgRsd_rWwqm7_FH7hgBk",
@@ -10,16 +10,93 @@ const firebaseConfig = {
   appId: "1:326153949470:web:0fa399bfde9bdce82c790f"
 };
 
-let auth = null;
-let db = null;
-const isFirebaseConfigured = firebaseConfig.apiKey && firebaseConfig.apiKey !== "YOUR_API_KEY";
+let currentUserToken = sessionStorage.getItem("clc_token") || null;
+let currentUserEmail = sessionStorage.getItem("clc_email") || null;
 
-if (isFirebaseConfigured && typeof firebase !== "undefined") {
-  firebase.initializeApp(firebaseConfig);
-  auth = firebase.auth();
-  db = firebase.firestore();
-}
-
+// Direct Firebase Auth & Firestore Connector (Needs NO external <script> files)
+const fbRest = {
+  async signIn(email, password) {
+    const res = await fetch(
+      `https://googleapis.com{firebaseConfig.apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password, returnSecureToken: true })
+      }
+    );
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || "Invalid email or password");
+    currentUserToken = data.idToken;
+    currentUserEmail = data.email;
+    sessionStorage.setItem("clc_token", data.idToken);
+    sessionStorage.setItem("clc_email", data.email);
+    return data;
+  },
+  signOut() {
+    currentUserToken = null;
+    currentUserEmail = null;
+    sessionStorage.removeItem("clc_token");
+    sessionStorage.removeItem("clc_email");
+  },
+  async getDocs(collection) {
+    const res = await fetch(
+      `https://googleapis.com{firebaseConfig.projectId}/databases/(default)/documents/${collection}`
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    if (!data.documents) return [];
+    return data.documents.map((doc) => {
+      const id = doc.name.split("/").pop();
+      const obj = { id };
+      for (const [k, v] of Object.entries(doc.fields || {})) {
+        obj[k] = v.stringValue ?? v.integerValue ?? "";
+      }
+      return obj;
+    }).reverse();
+  },
+  async getDoc(collection, id) {
+    const res = await fetch(
+      `https://googleapis.com{firebaseConfig.projectId}/databases/(default)/documents/${collection}/${id}`
+    );
+    if (!res.ok) return null;
+    const doc = await res.json();
+    const obj = { id };
+    for (const [k, v] of Object.entries(doc.fields || {})) {
+      obj[k] = v.stringValue ?? v.integerValue ?? "";
+    }
+    return obj;
+  },
+  async addDoc(collection, fieldsObj) {
+    const fields = {};
+    for (const [k, v] of Object.entries(fieldsObj)) {
+      fields[k] = { stringValue: String(v) };
+    }
+    const res = await fetch(
+      `https://googleapis.com{firebaseConfig.projectId}/databases/(default)/documents/${collection}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${currentUserToken}`
+        },
+        body: JSON.stringify({ fields })
+      }
+    );
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error?.message || "Permission denied. Check Firestore Rules.");
+    return data;
+  },
+  async deleteDoc(collection, id) {
+    const res = await fetch(
+      `https://googleapis.com{firebaseConfig.projectId}/databases/(default)/documents/${collection}/${id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${currentUserToken}` }
+      }
+    );
+    if (!res.ok) throw new Error("Could not delete item.");
+  }
+};
 
 // =========================================================================
 // 1A. FACULTY PATRONS & STAFF ADVISERS DATA
@@ -212,7 +289,7 @@ const defaultArticles = [
 ];
 
 // =========================================================================
-// HELPER: Compress Uploaded Portrait Photo (Works on Free Firestore Spark Plan)
+// HELPER: Compress Uploaded Portrait Photo
 // =========================================================================
 const compressImageToBase64 = (file, maxWidth = 340, quality = 0.78) =>
   new Promise((resolve, reject) => {
@@ -236,7 +313,7 @@ const compressImageToBase64 = (file, maxWidth = 340, quality = 0.78) =>
   });
 
 // =========================================================================
-// DEDICATED ARTICLE READER PAGE LOGIC (Runs only on article.html)
+// DEDICATED ARTICLE READER PAGE LOGIC (article.html)
 // =========================================================================
 const initArticleReaderPage = async () => {
   const readerContainer = document.getElementById("articleReaderContainer");
@@ -251,16 +328,8 @@ const initArticleReaderPage = async () => {
   }
 
   let article = defaultArticles.find((a) => a.id === articleId);
-
-  if (!article && db) {
-    try {
-      const doc = await db.collection("publications").doc(articleId).get();
-      if (doc.exists) {
-        article = { id: doc.id, ...doc.data() };
-      }
-    } catch (err) {
-      console.error("Error fetching article:", err);
-    }
+  if (!article) {
+    article = await fbRest.getDoc("publications", articleId);
   }
 
   if (!article) {
@@ -305,32 +374,26 @@ const initArticleReaderPage = async () => {
 };
 
 document.addEventListener("DOMContentLoaded", () => {
-  // Set current year in footer
   const yearEl = document.getElementById("year");
   if (yearEl) yearEl.textContent = new Date().getFullYear();
 
-  // If currently on article.html, load the full-page article reader and stop
   if (document.getElementById("articleReaderContainer")) {
     initArticleReaderPage();
     return;
   }
 
-  // 2. Mobile Navigation Toggle
+  // Mobile Navigation Toggle
   const menuToggle = document.getElementById("menuToggle");
   const navLinks = document.getElementById("navLinks");
-
-  menuToggle?.addEventListener("click", () => {
-    navLinks.classList.toggle("open");
-  });
-
+  menuToggle?.addEventListener("click", () => navLinks.classList.toggle("open"));
   navLinks?.querySelectorAll("a").forEach((link) => {
     link.addEventListener("click", () => navLinks.classList.remove("open"));
   });
 
-  // State variables
+  // State
   let currentExecutives = [...defaultExecutives];
   let currentArticles = [...defaultArticles];
-  let isAdminLoggedIn = false;
+  let isAdminLoggedIn = !!currentUserToken;
 
   const patronGrid = document.getElementById("patronGrid");
   const execGrid = document.getElementById("execGrid");
@@ -338,108 +401,96 @@ document.addEventListener("DOMContentLoaded", () => {
   const adminStudio = document.getElementById("adminStudio");
   const loginModal = document.getElementById("loginModal");
 
-  // Helper function to generate portrait card HTML
-  const createCardHTML = (person, index, type, cardClass) => `
-    <article class="${cardClass}" data-type="${type}" data-index="${index}">
-      <div class="exec-photo-wrap">
-        <img src="${person.photo}" alt="${person.name}" loading="lazy" />
-      </div>
-      <div class="exec-info">
-        <div>
-          <h3 class="exec-name">${person.name}</h3>
-          <span class="exec-level">${person.subtitle}</span>
-          <span class="exec-role">${person.role}</span>
-        </div>
-        <div>
-          <span class="exec-footer-link" style="display: block;">View Full Profile &rarr;</span>
-          ${
-            type === "exec" && isAdminLoggedIn && !String(person.id).startsWith("static-")
-              ? `<button type="button" class="exec-remove-btn" data-remove-exec="${person.id}">Remove Officer</button>`
-              : ""
-          }
-        </div>
-      </div>
-    </article>
-  `;
+  const syncAdminUI = () => {
+    isAdminLoggedIn = !!currentUserToken;
+    if (adminStudio) {
+      adminStudio.hidden = !isAdminLoggedIn;
+      if (isAdminLoggedIn) {
+        document.getElementById("adminUserEmail").textContent = `Logged in as: ${currentUserEmail}`;
+      }
+    }
+    renderArticles();
+    renderExecutives();
+  };
 
-  // 3A. Render Faculty Patrons & Staff Advisers
+  // Portrait Card Builder
+  const createCardHTML = (person, index, type, cardClass) => {
+    const initials = encodeURIComponent(person.name.split(" ").slice(0, 2).join(" "));
+    const placeholder = `https://placehold.co{initials}`;
+
+    return `
+      <article class="${cardClass}" data-type="${type}" data-index="${index}">
+        <div class="exec-photo-wrap">
+          <img src="${person.photo}" alt="${person.name}" loading="lazy" onerror="this.onerror=null;this.src='${placeholder}';" />
+        </div>
+        <div class="exec-info">
+          <div>
+            <h3 class="exec-name">${person.name}</h3>
+            <span class="exec-level">${person.subtitle}</span>
+            <span class="exec-role">${person.role}</span>
+          </div>
+          <div>
+            <span class="exec-footer-link" style="display: block;">View Full Profile &rarr;</span>
+            ${
+              type === "exec" && isAdminLoggedIn && !String(person.id).startsWith("static-")
+                ? `<button type="button" class="exec-remove-btn" data-remove-exec="${person.id}">Remove Officer</button>`
+                : ""
+            }
+          </div>
+        </div>
+      </article>
+    `;
+  };
+
   if (patronGrid) {
-    patronGrid.innerHTML = patrons
-      .map((patron, index) => createCardHTML(patron, index, "patron", "patron-card"))
-      .join("");
+    patronGrid.innerHTML = patrons.map((p, i) => createCardHTML(p, i, "patron", "patron-card")).join("");
   }
 
-  // 3B. Render Student Executive Council (with Mobile "Show More" toggle)
   let mobileToggleWrap = null;
   const renderExecutives = () => {
     if (!execGrid) return;
-    execGrid.innerHTML = currentExecutives
-      .map((exec, index) => createCardHTML(exec, index, "exec", "exec-card"))
-      .join("");
+    execGrid.innerHTML = currentExecutives.map((ex, i) => createCardHTML(ex, i, "exec", "exec-card")).join("");
 
     if (mobileToggleWrap) mobileToggleWrap.remove();
     if (currentExecutives.length > 4) {
       mobileToggleWrap = document.createElement("div");
       mobileToggleWrap.className = "exec-more-wrap";
-
       const moreBtn = document.createElement("button");
       moreBtn.type = "button";
       moreBtn.className = "btn btn-primary exec-more-btn";
       moreBtn.textContent = execGrid.classList.contains("show-all")
         ? "Show Less"
         : `View All Executives (${currentExecutives.length - 4} More)`;
-
       moreBtn.addEventListener("click", () => {
         const isExpanded = execGrid.classList.toggle("show-all");
-        moreBtn.textContent = isExpanded
-          ? "Show Less"
-          : `View All Executives (${currentExecutives.length - 4} More)`;
+        moreBtn.textContent = isExpanded ? "Show Less" : `View All Executives (${currentExecutives.length - 4} More)`;
       });
-
       mobileToggleWrap.appendChild(moreBtn);
       execGrid.insertAdjacentElement("afterend", mobileToggleWrap);
     }
   };
 
-  // Load cloud-added executives from Firestore
-  const loadFirestoreExecutives = async () => {
-    if (!db) {
-      renderExecutives();
-      return;
-    }
-    try {
-      const snapshot = await db.collection("executives").orderBy("createdAt", "desc").get();
-      const cloudExecs = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-      currentExecutives = [...cloudExecs, ...defaultExecutives];
-    } catch (err) {
-      console.warn("Using default executives:", err.message);
-      currentExecutives = [...defaultExecutives];
-    }
+  const loadCloudExecutives = async () => {
+    const cloudExecs = await fbRest.getDocs("executives");
+    currentExecutives = [...cloudExecs, ...defaultExecutives];
     renderExecutives();
   };
 
-  loadFirestoreExecutives();
-
-  // 4. Interactive Profile Modal (Patrons & Executives)
+  // Profile Modal
   const bioModal = document.getElementById("bioModal");
-  const closeModal = document.getElementById("closeModal");
-
   const openProfileModal = async (e) => {
-    // Handle "Remove Officer" button click if DG is logged in
     const removeBtn = e.target.closest("[data-remove-exec]");
-    if (removeBtn && isAdminLoggedIn && db) {
+    if (removeBtn && isAdminLoggedIn) {
       e.stopPropagation();
-      const execId = removeBtn.dataset.removeExec;
       if (confirm("Remove this officer from the Executive Council?")) {
-        await db.collection("executives").doc(execId).delete();
-        await loadFirestoreExecutives();
+        await fbRest.deleteDoc("executives", removeBtn.dataset.removeExec);
+        await loadCloudExecutives();
       }
       return;
     }
 
     const card = e.target.closest("[data-type]");
     if (!card || !bioModal) return;
-
     const list = card.dataset.type === "patron" ? patrons : currentExecutives;
     const person = list[card.dataset.index];
     if (!person) return;
@@ -449,7 +500,6 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("modalLevel").textContent = person.subtitle;
     document.getElementById("modalRole").textContent = person.role;
     document.getElementById("modalBio").textContent = person.bio;
-
     bioModal.classList.add("active");
     bioModal.setAttribute("aria-hidden", "false");
   };
@@ -463,23 +513,12 @@ document.addEventListener("DOMContentLoaded", () => {
       m.setAttribute("aria-hidden", "true");
     });
   };
-
-  closeModal?.addEventListener("click", hideAllModals);
+  document.getElementById("closeModal")?.addEventListener("click", hideAllModals);
   document.getElementById("closeLoginModal")?.addEventListener("click", hideAllModals);
+  document.querySelectorAll(".modal").forEach((m) => m.addEventListener("click", (e) => { if (e.target === m) hideAllModals(); }));
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideAllModals(); });
 
-  document.querySelectorAll(".modal").forEach((modalEl) => {
-    modalEl.addEventListener("click", (e) => {
-      if (e.target === modalEl) hideAllModals();
-    });
-  });
-
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") hideAllModals();
-  });
-
-  // =========================================================================
-  // 5. PUBLICATIONS & DG EXECUTIVE STUDIO
-  // =========================================================================
+  // Articles Rendering & Cloud Fetch
   const renderArticles = () => {
     if (!pubGrid) return;
     pubGrid.innerHTML = currentArticles
@@ -511,49 +550,33 @@ document.addEventListener("DOMContentLoaded", () => {
       .join("");
   };
 
-  const loadFirestoreArticles = async () => {
-    if (!db) {
-      renderArticles();
-      return;
-    }
-    try {
-      const snapshot = await db.collection("publications").orderBy("createdAt", "desc").get();
-      const cloudArticles = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-      currentArticles = cloudArticles.length > 0 ? [...cloudArticles, ...defaultArticles] : [...defaultArticles];
-    } catch (err) {
-      console.warn("Using default publications:", err.message);
-      currentArticles = [...defaultArticles];
-    }
+  const loadCloudArticles = async () => {
+    const cloudArticles = await fbRest.getDocs("publications");
+    currentArticles = cloudArticles.length > 0 ? [...cloudArticles, ...defaultArticles] : [...defaultArticles];
     renderArticles();
   };
 
-  loadFirestoreArticles();
-
-  // Delete Article Handler
   pubGrid?.addEventListener("click", async (e) => {
     const delBtn = e.target.closest("[data-del-id]");
-    if (delBtn && isAdminLoggedIn && db) {
-      const docId = delBtn.dataset.delId;
-      if (confirm("Are you sure you want to permanently delete this publication?")) {
-        await db.collection("publications").doc(docId).delete();
-        await loadFirestoreArticles();
+    if (delBtn && isAdminLoggedIn) {
+      if (confirm("Permanently delete this publication?")) {
+        await fbRest.deleteDoc("publications", delBtn.dataset.delId);
+        await loadCloudArticles();
       }
     }
   });
 
-  // Studio Tab Switcher (Publish Article vs Add Executive)
+  // Studio Tabs
   document.querySelectorAll(".studio-tab").forEach((tabBtn) => {
     tabBtn.addEventListener("click", () => {
       document.querySelectorAll(".studio-tab").forEach((b) => b.classList.remove("active"));
       tabBtn.classList.add("active");
-      const targetPanel = tabBtn.dataset.tab;
-      document.querySelectorAll(".studio-panel").forEach((panel) => {
-        panel.hidden = panel.dataset.panel !== targetPanel;
-      });
+      const target = tabBtn.dataset.tab;
+      document.querySelectorAll(".studio-panel").forEach((p) => { p.hidden = p.dataset.panel !== target; });
     });
   });
 
-  // Open Executive Login Modal
+  // Admin Login / Logout
   document.getElementById("openAdminBtn")?.addEventListener("click", () => {
     if (isAdminLoggedIn) {
       adminStudio.hidden = false;
@@ -565,78 +588,48 @@ document.addEventListener("DOMContentLoaded", () => {
     loginModal.setAttribute("aria-hidden", "false");
   });
 
-  // Listen for Firebase Auth State Changes
-  if (auth) {
-    auth.onAuthStateChanged((user) => {
-      isAdminLoggedIn = !!user;
-      if (user) {
-        adminStudio.hidden = false;
-        document.getElementById("adminUserEmail").textContent = `Logged in as: ${user.email}`;
-      } else {
-        adminStudio.hidden = true;
-      }
-      renderArticles();
-      renderExecutives();
-    });
-  }
-
-    // Handle Executive Login Form
   document.getElementById("adminLoginForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const email = document.getElementById("adminEmail").value.trim();
     const password = document.getElementById("adminPassword").value;
     const errorEl = document.getElementById("loginError");
-
-    if (!auth) {
-      errorEl.textContent = "Firebase is not configured yet. Paste your Firebase keys into js/app.js first.";
-      errorEl.hidden = false;
-      return;
-    }
-
     try {
-      await auth.signInWithEmailAndPassword(email, password);
+      await fbRest.signIn(email, password);
       e.target.reset();
       hideAllModals();
+      syncAdminUI();
     } catch (err) {
-      errorEl.textContent = "Invalid credentials or unauthorized executive account.";
+      errorEl.textContent = "Login failed: " + err.message;
       errorEl.hidden = false;
     }
   });
 
-  // Logout Executive
-  document.getElementById("logoutAdminBtn")?.addEventListener("click", async () => {
-    if (auth) await auth.signOut();
+  document.getElementById("logoutAdminBtn")?.addEventListener("click", () => {
+    fbRest.signOut();
+    syncAdminUI();
   });
 
-  // Publish New Article to Firestore
+  // Publish Article
   document.getElementById("publishForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!db || !isAdminLoggedIn) return;
-
+    if (!isAdminLoggedIn) return;
     const btn = document.getElementById("publishSubmitBtn");
     btn.disabled = true;
     btn.textContent = "Publishing...";
-
-    const today = new Date().toLocaleDateString("en-GB", {
-      day: "numeric",
-      month: "short",
-      year: "numeric"
-    });
-
+    const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
     try {
-      await db.collection("publications").add({
+      await fbRest.addDoc("publications", {
         title: document.getElementById("artTitle").value.trim(),
         category: document.getElementById("artCategory").value,
         author: document.getElementById("artAuthor").value.trim(),
         readTime: document.getElementById("artReadTime").value.trim() || "4 min read",
         summary: document.getElementById("artSummary").value.trim(),
         body: document.getElementById("artBody").value.trim(),
-        date: today,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        date: today
       });
-      e.target.reset();
-      await loadFirestoreArticles();
-      alert("Article published live! Visitors can now read it on its full page.");
+            e.target.reset();
+      await loadCloudArticles();
+      alert("Article published live!");
     } catch (err) {
       alert("Error publishing article: " + err.message);
     } finally {
@@ -645,33 +638,26 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // Add New Executive Officer to Firestore (with automatic photo compression)
+  // Add Executive
   document.getElementById("addExecForm")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!db || !isAdminLoggedIn) return;
-
+    if (!isAdminLoggedIn) return;
     const fileInput = document.getElementById("execPhotoFile");
-    if (!fileInput.files || !fileInput.files[0]) {
-      alert("Please select a portrait photo for the executive.");
-      return;
-    }
-
+    if (!fileInput.files?.[0]) return alert("Please select a portrait photo.");
     const btn = document.getElementById("addExecSubmitBtn");
     btn.disabled = true;
-    btn.textContent = "Compressing Photo & Saving...";
-
+    btn.textContent = "Saving Officer...";
     try {
       const compressedPhoto = await compressImageToBase64(fileInput.files[0]);
-      await db.collection("executives").add({
+      await fbRest.addDoc("executives", {
         name: document.getElementById("execName").value.trim(),
         subtitle: document.getElementById("execLevel").value.trim(),
         role: document.getElementById("execRole").value.trim(),
         bio: document.getElementById("execBio").value.trim(),
-        photo: compressedPhoto,
-        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        photo: compressedPhoto
       });
       e.target.reset();
-      await loadFirestoreExecutives();
+      await loadCloudExecutives();
       alert("Executive officer added to the council!");
     } catch (err) {
       alert("Error adding executive: " + err.message);
@@ -681,47 +667,38 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  // 6. Animated Impact Counters on Scroll
+  // Initialize Data & Counters
+  syncAdminUI();
+  loadCloudArticles();
+  loadCloudExecutives();
+
   const counters = document.querySelectorAll(".counter");
   let counted = false;
-
-  const animateCounters = () => {
-    counters.forEach((counter) => {
-      const target = +counter.dataset.target;
-      const duration = 1500;
-      const stepTime = 20;
-      const increment = target / (duration / stepTime);
-      let current = 0;
-
-      const updateCount = () => {
-        current += increment;
-        if (current < target) {
-          counter.textContent = Math.ceil(current) + "+";
-          setTimeout(updateCount, stepTime);
-        } else {
-          counter.textContent = target + (target === 100 ? "%" : "+");
-        }
-      };
-      updateCount();
-    });
-  };
-
   const statsSection = document.getElementById("statsSection");
   if (statsSection) {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.isIntersecting && !counted) {
-          animateCounters();
-          counted = true;
-        }
-      },
-      { threshold: 0.4 }
-    );
-    observer.observe(statsSection);
+    new IntersectionObserver((entries) => {
+      if (entries[0].isIntersecting && !counted) {
+        counted = true;
+        counters.forEach((c) => {
+          const target = +c.dataset.target;
+          let cur = 0;
+          const step = () => {
+            cur += target / 75;
+            if (cur < target) {
+              c.textContent = Math.ceil(cur) + "+";
+              setTimeout(step, 20);
+            } else {
+              c.textContent = target + (target === 100 ? "%" : "+");
+            }
+          };
+          step();
+        });
+      }
+    }, { threshold: 0.4 }).observe(statsSection);
   }
 
-  // 7. Save as Official PDF Trigger
   const handlePrint = () => window.print();
   document.getElementById("printBtn")?.addEventListener("click", handlePrint);
   document.getElementById("footerPrintBtn")?.addEventListener("click", handlePrint);
 });
+
